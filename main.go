@@ -15,9 +15,10 @@ import (
 	"google.golang.org/api/option"
 )
 
+// extractBash parses the LLM response and isolates the executable bash code.
 func extractBash(text string) string {
-	patron := "(?s)\\x60\\x60\\x60(?:bash|sh)?\n(.*?)\n?\\x60\\x60\\x60"
-	re := regexp.MustCompile(patron)
+	pattern := "(?s)\\x60\\x60\\x60(?:bash|sh)?\n(.*?)\n?\\x60\\x60\\x60"
+	re := regexp.MustCompile(pattern)
 	matches := re.FindStringSubmatch(text)
 	if len(matches) > 1 {
 		return strings.TrimSpace(matches[1])
@@ -25,77 +26,95 @@ func extractBash(text string) string {
 	return strings.TrimSpace(text)
 }
 
+// executeScript runs the bash script on the local system and returns its output.
+func executeScript(script string) (string, error) {
+	cmd := exec.Command("bash", "-c", script)
+	output, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(output)), err
+}
+
+// getLLMResponse sends a prompt to the model and returns the raw text response.
+func getLLMResponse(ctx context.Context, model *genai.GenerativeModel, prompt string) (string, error) {
+	resp, err := model.GenerateContent(ctx, genai.Text(prompt))
+	if err != nil {
+		return "", err
+	}
+
+	var llmResponse string
+	for _, cand := range resp.Candidates {
+		if cand.Content != nil && len(cand.Content.Parts) > 0 {
+			llmResponse = fmt.Sprintf("%v", cand.Content.Parts[0])
+			break
+		}
+	}
+	return llmResponse, nil
+}
+
 func main() {
-	// 1. Recibir la tarea desde la consola
-	tareaPtr := flag.String("task", "", "La tarea que el agente debe ejecutar")
+	// 1. Parse command line arguments
+	taskPtr := flag.String("task", "", "The task the agent should execute")
 	flag.Parse()
 
-	if *tareaPtr == "" {
-		fmt.Println("Error: Debes proporcionar una tarea.")
-		fmt.Println("Uso: go run main.go -task \"tu instrucción aquí\"")
+	if *taskPtr == "" {
+		fmt.Println("Error: You must provide a task.")
+		fmt.Println("Usage: go run main.go -task \"your instruction here\"")
 		os.Exit(1)
 	}
-	tarea := *tareaPtr
+	task := *taskPtr
 
-	// 2. Cargar configuración
+	// 2. Load environment variables
 	_ = godotenv.Load()
 	apiKey := os.Getenv("GEMINI_API_KEY")
 	if apiKey == "" {
-		log.Fatal("Error: GEMINI_API_KEY no está configurada")
+		log.Fatal("Error: GEMINI_API_KEY is not set. Please check your .env file.")
 	}
 
+	// 3. Initialize Gemini Client
 	ctx := context.Background()
 	client, err := genai.NewClient(ctx, option.WithAPIKey(apiKey))
 	if err != nil {
-		log.Fatalf("Error creando el cliente: %v", err)
+		log.Fatalf("Error creating client: %v", err)
 	}
 	defer client.Close()
 
 	model := client.GenerativeModel("gemini-2.5-flash")
 
-	promptBase := "Instrucción estricta: Eres un agente CLI. Responde ÚNICAMENTE con código Bash ejecutable dentro de bloques de tres comillas invertidas. Cero explicaciones.\n\nTarea: " + tarea
+	// 4. Define the CodeAct logic
+	promptBase := "Strict instruction: You are a CLI agent. Respond ONLY with executable Bash code inside triple backticks. Zero explanations.\n\nTask: " + task
+	maxAttempts := 3
+	currentPrompt := promptBase
 
-	maxIntentos := 3
-	promptActual := promptBase
+	// 5. CodeAct Execution and Feedback Loop
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		fmt.Printf("\n--- Attempt %d of %d ---\n", attempt, maxAttempts)
+		fmt.Printf("Analyzing task: '%s'...\n", task)
 
-	// 3. Bucle CodeAct
-	for intento := 1; intento <= maxIntentos; intento++ {
-		fmt.Printf("\n--- Intento %d de %d ---\n", intento, maxIntentos)
-		fmt.Printf("Analizando la tarea: '%s'...\n", tarea)
-
-		resp, err := model.GenerateContent(ctx, genai.Text(promptActual))
+		// Fetch script from LLM
+		rawResponse, err := getLLMResponse(ctx, model, currentPrompt)
 		if err != nil {
-			log.Fatalf("Error generando contenido: %v", err)
+			log.Fatalf("Error generating content: %v", err)
 		}
 
-		var llmResponse string
-		for _, cand := range resp.Candidates {
-			if cand.Content != nil && len(cand.Content.Parts) > 0 {
-				llmResponse = fmt.Sprintf("%v", cand.Content.Parts[0])
-				break
-			}
-		}
+		bashScript := extractBash(rawResponse)
+		fmt.Println("Executing script...")
 
-		scriptBash := extractBash(llmResponse)
-		fmt.Println("Ejecutando script...")
+		// Execute natively
+		output, execErr := executeScript(bashScript)
 
-		cmd := exec.Command("bash", "-c", scriptBash)
-		salida, errCmd := cmd.CombinedOutput()
-		salidaStr := strings.TrimSpace(string(salida))
-
-		if errCmd != nil {
-			fmt.Printf("❌ Falló la ejecución: %v\nDetalle: %s\n", errCmd, salidaStr)
-			promptActual = fmt.Sprintf("%s\n\nTu script anterior falló con este error:\n%s\nPor favor, corrige el código Bash y devuelve solo el nuevo código.", promptBase, salidaStr)
+		if execErr != nil {
+			fmt.Printf("❌ Execution failed: %v\nDetails: %s\n", execErr, output)
+			// Construct feedback loop
+			currentPrompt = fmt.Sprintf("%s\n\nYour previous script failed with this error:\n%s\nPlease fix the Bash code and return ONLY the new code.", promptBase, output)
 		} else {
-			fmt.Printf("✅ ¡Ejecución exitosa!\n")
-			if salidaStr != "" {
-				fmt.Printf("Salida: %s\n", salidaStr)
+			fmt.Printf("✅ Execution successful!\n")
+			if output != "" {
+				fmt.Printf("Output: %s\n", output)
 			}
-			break
+			break // Exit loop on success
 		}
 
-		if intento == maxIntentos {
-			fmt.Println("Se alcanzó el límite de intentos. La tarea no se completó.")
+		if attempt == maxAttempts {
+			fmt.Println("Max attempts reached. Task could not be completed.")
 		}
 	}
 }
